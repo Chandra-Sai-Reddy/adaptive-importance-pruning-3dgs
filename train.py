@@ -45,6 +45,27 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     if not SPARSE_ADAM_AVAILABLE and opt.optimizer_type == "sparse_adam":
         sys.exit(f"Trying to use sparse adam but it is not installed, please install the correct rasterizer using pip install [3dgs_accel].")
 
+    valid_pruning_methods = {
+        "none",
+        "random",
+        "opacity",
+        "opacity_volume",
+        "importance",
+    }
+    if opt.pruning_method not in valid_pruning_methods:
+        raise ValueError(
+            f"Unknown pruning method: {opt.pruning_method}. "
+            f"Choose from {sorted(valid_pruning_methods)}."
+        )
+    if not 0.0 < opt.target_retention <= 1.0:
+        raise ValueError(
+            "target_retention must be in the interval (0, 1]."
+        )
+    if opt.prune_interval <= 0:
+        raise ValueError("prune_interval must be positive.")
+    if opt.prune_events <= 0:
+        raise ValueError("prune_events must be positive.")
+
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(dataset.sh_degree, opt.optimizer_type)
@@ -67,6 +88,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     viewpoint_indices = list(range(len(viewpoint_stack)))
     ema_loss_for_log = 0.0
     ema_Ll1depth_for_log = 0.0
+    pruning_initial_count = None
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -161,7 +183,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 scene.save(iteration)
 
             # Densification and importance-score instrumentation
-            track_importance = opt.importance_log_interval > 0
+            track_importance = (
+                opt.importance_log_interval > 0
+                or opt.pruning_method == "importance"
+            )
 
             if iteration < opt.densify_until_iter:
                 gaussians.max_radii2D[visibility_filter] = torch.max(
@@ -176,7 +201,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 )
 
             if (
-                track_importance
+                opt.importance_log_interval > 0
                 and iteration % opt.importance_log_interval == 0
             ):
                 log_importance_statistics(
@@ -213,6 +238,77 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 else:
                     gaussians.optimizer.step()
                     gaussians.optimizer.zero_grad(set_to_none = True)
+
+            pruning_enabled = opt.pruning_method != "none"
+            pruning_offset = iteration - opt.prune_from_iter
+            pruning_is_due = (
+                pruning_enabled
+                and pruning_offset >= 0
+                and pruning_offset % opt.prune_interval == 0
+            )
+
+            if pruning_is_due:
+                pruning_event = (
+                    pruning_offset // opt.prune_interval
+                ) + 1
+
+                if pruning_event <= opt.prune_events:
+                    if pruning_initial_count is None:
+                        pruning_initial_count = (
+                            gaussians.get_xyz.shape[0]
+                        )
+
+                    progress = (
+                        pruning_event / opt.prune_events
+                    )
+                    scheduled_retention = (
+                        1.0
+                        - (1.0 - opt.target_retention)
+                        * progress
+                    )
+                    target_count = round(
+                        pruning_initial_count
+                        * scheduled_retention
+                    )
+
+                    result = gaussians.prune_to_count(
+                        opt.pruning_method,
+                        target_count,
+                    )
+
+                    print(
+                        f"\n[ITER {iteration}] Pruning: "
+                        f"method={opt.pruning_method} "
+                        f"event={pruning_event}/{opt.prune_events} "
+                        f"scheduled_retention="
+                        f"{scheduled_retention:.4f} "
+                        f"before={result['before']} "
+                        f"removed={result['removed']} "
+                        f"after={result['after']} "
+                        f"threshold={result['threshold']:.6e}"
+                    )
+
+                    if tb_writer:
+                        tb_writer.add_scalar(
+                            "pruning/gaussian_count",
+                            result["after"],
+                            iteration,
+                        )
+                        tb_writer.add_scalar(
+                            "pruning/removed",
+                            result["removed"],
+                            iteration,
+                        )
+                        tb_writer.add_scalar(
+                            "pruning/scheduled_retention",
+                            scheduled_retention,
+                            iteration,
+                        )
+                        tb_writer.add_scalar(
+                            "pruning/threshold",
+                            result["threshold"],
+                            iteration,
+                        )
 
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))

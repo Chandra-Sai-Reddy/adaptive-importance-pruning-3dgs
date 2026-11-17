@@ -98,6 +98,11 @@ class OptimizationParams(ParamGroup):
         self.random_background = False
         self.optimizer_type = "default"
         self.importance_log_interval = 0
+        self.pruning_method = "none"
+        self.target_retention = 1.0
+        self.prune_from_iter = 16_000
+        self.prune_interval = 4_000
+        self.prune_events = 3
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):

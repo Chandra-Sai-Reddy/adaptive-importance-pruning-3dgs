@@ -361,7 +361,8 @@ class GaussianModel:
 
         self.denom = self.denom[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
-        self.tmp_radii = self.tmp_radii[valid_points_mask]
+        if getattr(self, "tmp_radii", None) is not None:
+            self.tmp_radii = self.tmp_radii[valid_points_mask]
 
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
@@ -487,6 +488,72 @@ class GaussianModel:
             "opacity_normalized": opacity_normalized,
             "volume_normalized": volume_normalized,
             "gradient_normalized": gradient_normalized,
+        }
+
+    @torch.no_grad()
+    def prune_to_count(self, method, target_count):
+        current_count = self.get_xyz.shape[0]
+        target_count = int(max(1, min(target_count, current_count)))
+        prune_count = current_count - target_count
+
+        if prune_count <= 0:
+            return {
+                "before": current_count,
+                "removed": 0,
+                "after": current_count,
+                "threshold": float("nan"),
+            }
+
+        if method == "random":
+            scores = torch.rand(
+                current_count,
+                device=self.get_xyz.device,
+            )
+        elif method == "opacity":
+            scores = self.get_opacity.squeeze(-1)
+        elif method in ("opacity_volume", "importance"):
+            components = self.importance_components()
+            if method == "opacity_volume":
+                scores = (
+                    components["opacity_normalized"]
+                    * components["volume_normalized"]
+                )
+            else:
+                scores = components["score"]
+        else:
+            raise ValueError(
+                f"Unsupported pruning method: {method}"
+            )
+
+        removed_scores, removed_indices = torch.topk(
+            scores,
+            k=prune_count,
+            largest=False,
+            sorted=False,
+        )
+
+        prune_mask = torch.zeros(
+            current_count,
+            device=self.get_xyz.device,
+            dtype=torch.bool,
+        )
+        prune_mask[removed_indices] = True
+        threshold = removed_scores.max().item()
+
+        self.prune_points(prune_mask)
+
+        # Start a fresh activity window for the next pruning event.
+        self.xyz_gradient_accum.zero_()
+        self.denom.zero_()
+        self.max_radii2D.zero_()
+
+        torch.cuda.empty_cache()
+
+        return {
+            "before": current_count,
+            "removed": prune_count,
+            "after": self.get_xyz.shape[0],
+            "threshold": threshold,
         }
 
     def densify_and_prune(self, max_grad, min_opacity, extent,
