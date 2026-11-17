@@ -449,7 +449,48 @@ class GaussianModel:
 
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_tmp_radii)
 
-    def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, radii):
+    @staticmethod
+    def _robust_normalize(values, lower_quantile=0.01,
+                          upper_quantile=0.99, eps=1e-12):
+        values = torch.nan_to_num(
+            values, nan=0.0, posinf=0.0, neginf=0.0
+        )
+        lower = torch.quantile(values, lower_quantile)
+        upper = torch.quantile(values, upper_quantile)
+        scale = torch.clamp(upper - lower, min=eps)
+        return torch.clamp((values - lower) / scale, 0.0, 1.0)
+
+    @torch.no_grad()
+    def importance_components(self):
+        opacity = self.get_opacity.squeeze(-1)
+        volume = torch.prod(self.get_scaling, dim=1)
+        gradient = (
+            self.xyz_gradient_accum
+            / torch.clamp_min(self.denom, 1.0)
+        ).squeeze(-1)
+        gradient = torch.nan_to_num(
+            gradient, nan=0.0, posinf=0.0, neginf=0.0
+        )
+
+        opacity_normalized = self._robust_normalize(opacity)
+        volume_normalized = self._robust_normalize(volume)
+        gradient_normalized = self._robust_normalize(gradient)
+
+        score = (
+            opacity_normalized
+            * volume_normalized
+            * torch.log1p(gradient_normalized)
+        )
+
+        return {
+            "score": score,
+            "opacity_normalized": opacity_normalized,
+            "volume_normalized": volume_normalized,
+            "gradient_normalized": gradient_normalized,
+        }
+
+    def densify_and_prune(self, max_grad, min_opacity, extent,
+                          max_screen_size, radii):
         grads = self.xyz_gradient_accum / self.denom
         grads[grads.isnan()] = 0.0
 

@@ -51,7 +51,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     scene = Scene(dataset, gaussians)
     gaussians.training_setup(opt)
     if checkpoint:
-        (model_params, first_iter) = torch.load(checkpoint)
+        (model_params, first_iter) = torch.load(checkpoint, weights_only=False)
         gaussians.restore(model_params, opt)
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
@@ -160,17 +160,46 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
 
-            # Densification
-            if iteration < opt.densify_until_iter:
-                # Keep track of max radii in image-space for pruning
-                gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
-                gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
+            # Densification and importance-score instrumentation
+            track_importance = opt.importance_log_interval > 0
 
+            if iteration < opt.densify_until_iter:
+                gaussians.max_radii2D[visibility_filter] = torch.max(
+                    gaussians.max_radii2D[visibility_filter],
+                    radii[visibility_filter],
+                )
+
+            if iteration < opt.densify_until_iter or track_importance:
+                gaussians.add_densification_stats(
+                    viewspace_point_tensor,
+                    visibility_filter,
+                )
+
+            if (
+                track_importance
+                and iteration % opt.importance_log_interval == 0
+            ):
+                log_importance_statistics(
+                    gaussians,
+                    iteration,
+                    tb_writer,
+                )
+
+            if iteration < opt.densify_until_iter:
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     size_threshold = 20 if iteration > opt.opacity_reset_interval else None
-                    gaussians.densify_and_prune(opt.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold, radii)
-                
-                if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
+                    gaussians.densify_and_prune(
+                        opt.densify_grad_threshold,
+                        0.005,
+                        scene.cameras_extent,
+                        size_threshold,
+                        radii,
+                    )
+
+                if iteration % opt.opacity_reset_interval == 0 or (
+                    dataset.white_background
+                    and iteration == opt.densify_from_iter
+                ):
                     gaussians.reset_opacity()
 
             # Optimizer step
@@ -188,6 +217,55 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+
+def log_importance_statistics(gaussians, iteration, tb_writer):
+    components = gaussians.importance_components()
+    score = components["score"]
+
+    levels = torch.tensor(
+        [0.0, 0.25, 0.5, 0.75, 0.9, 0.99, 1.0],
+        device=score.device,
+    )
+    values = torch.quantile(score, levels).cpu().tolist()
+    labels = (
+        "min",
+        "p25",
+        "p50",
+        "p75",
+        "p90",
+        "p99",
+        "max",
+    )
+
+    summary = " ".join(
+        f"{label}={value:.6e}"
+        for label, value in zip(labels, values)
+    )
+
+    print(
+        f"\n[ITER {iteration}] Importance score: "
+        f"count={score.numel()} {summary}"
+    )
+
+    if tb_writer:
+        for label, value in zip(labels, values):
+            tb_writer.add_scalar(
+                f"importance/score_{label}",
+                value,
+                iteration,
+            )
+
+        for name in (
+            "opacity_normalized",
+            "volume_normalized",
+            "gradient_normalized",
+        ):
+            tb_writer.add_scalar(
+                f"importance/{name}_mean",
+                components[name].mean().item(),
+                iteration,
+            )
+
 
 def prepare_output_and_logger(args):    
     if not args.model_path:
