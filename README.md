@@ -10,6 +10,16 @@ The primary hypothesis was not supported: **opacity-only ranking gave the best q
 
 ![Cross-scene quality-compression curves](results/figures/multiscene_metrics.png)
 
+## Qualitative results at 25% retention
+
+These are direct held-out-view renderings from the completed experiments, not AI-generated images. Each row compares the same view and the same scene-specific Gaussian count.
+
+| Scene | Ground truth | Random | Opacity | Opacity × volume | Full importance |
+|---|---|---|---|---|---|
+| **Bicycle** | <img src="results/qualitative/bicycle/ground_truth.jpg" width="180" alt="Bicycle ground truth"> | <img src="results/qualitative/bicycle/random-r25.jpg" width="180" alt="Bicycle random pruning"> | <img src="results/qualitative/bicycle/opacity-r25.jpg" width="180" alt="Bicycle opacity pruning"> | <img src="results/qualitative/bicycle/opacity_volume-r25.jpg" width="180" alt="Bicycle opacity volume pruning"> | <img src="results/qualitative/bicycle/importance-r25.jpg" width="180" alt="Bicycle full importance pruning"> |
+| **Garden** | <img src="results/qualitative/garden/ground_truth.jpg" width="180" alt="Garden ground truth"> | <img src="results/qualitative/garden/random-r25.jpg" width="180" alt="Garden random pruning"> | <img src="results/qualitative/garden/opacity-r25.jpg" width="180" alt="Garden opacity pruning"> | <img src="results/qualitative/garden/opacity_volume-r25.jpg" width="180" alt="Garden opacity volume pruning"> | <img src="results/qualitative/garden/importance-r25.jpg" width="180" alt="Garden full importance pruning"> |
+| **Room** | <img src="results/qualitative/room/ground_truth.jpg" width="180" alt="Room ground truth"> | <img src="results/qualitative/room/random-r25.jpg" width="180" alt="Room random pruning"> | <img src="results/qualitative/room/opacity-r25.jpg" width="180" alt="Room opacity pruning"> | <img src="results/qualitative/room/opacity_volume-r25.jpg" width="180" alt="Room opacity volume pruning"> | <img src="results/qualitative/room/importance-r25.jpg" width="180" alt="Room full importance pruning"> |
+
 - [Purdue Anvil environment setup](docs/ANVIL_SETUP.md)
 - [Complete reproduction protocol](docs/REPRODUCIBILITY.md)
 - [Final results and interpretation](docs/FINAL_RESULTS.md)

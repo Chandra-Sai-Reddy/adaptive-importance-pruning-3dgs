@@ -48,4 +48,4 @@ The ablation still provides a useful secondary result. At 25% retention, adding 
 
 ![Matched experiment renderings at 25% retention](../results/figures/multiscene_qualitative_all_methods.png)
 
-The CSV in `results/multiscene_summary.csv` contains every scene-level metric, count, and PLY size used in the report. Figures above use direct experiment outputs; they are not AI-generated.
+Individual Bicycle, Garden, and Room renderings for every method are available in [`results/qualitative/`](../results/qualitative/). The CSV in `results/multiscene_summary.csv` contains every scene-level metric, count, and PLY size used in the report. All qualitative images are direct experiment outputs; they are not AI-generated.
