@@ -1,0 +1,263 @@
+% CSC 8851 Final Project Report -- Fall 2026
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[pagenumbers]{cvpr}
+\input{preamble}
+
+\definecolor{cvprblue}{rgb}{0.21,0.49,0.74}
+\usepackage[breaklinks,colorlinks,allcolors=cvprblue]{hyperref}
+
+\def\paperID{}
+\def\confName{CSC 8851 Final Project Report}
+\def\confYear{Fall 2026}
+
+\title{Adaptive Importance Pruning for Memory-Efficient\\3D Gaussian Splatting}
+
+\author{Chandra Sai Reddy Donthireddy\\
+\texttt{cdonthireddy1@student.gsu.edu} \quad Panther ID: \texttt{002846653}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+3D Gaussian Splatting (3DGS) provides real-time novel-view rendering, but a scene can contain millions of Gaussian primitives. We test whether opacity, spatial volume, and accumulated screen-space gradient activity can jointly identify redundant primitives during training. From common iteration-15,000 checkpoints, four ranking rules are evaluated at 75\%, 50\%, and 25\% retention on Bicycle, Garden, and Room, producing 39 configurations. Opacity-only ranking is strongest on every scene. At 25\% retention it reduces Gaussian count and PLY storage by 75\% while losing only 0.407 dB mean PSNR. The proposed multiplicative score does not outperform opacity or random ranking, so the primary hypothesis is rejected. Gradient activity nevertheless improves opacity-times-volume by 0.635 dB at 25\% retention, suggesting that the signal is useful but the multiplicative volume term is poorly calibrated.
+\end{abstract}
+
+\section{Introduction}
+Novel-view synthesis reconstructs a scene from calibrated photographs and renders images from unseen camera poses. Neural Radiance Fields (NeRFs) achieve strong quality through volumetric rendering, but their repeated network evaluations are expensive~\cite{mildenhall2020nerf}. Mip-NeRF 360 improves unbounded real-world reconstruction and provides the scenes used in this work~\cite{barron2022mipnerf360}. In contrast, 3D Gaussian Splatting (3DGS) represents a scene explicitly using learned 3D Gaussians and renders them with a differentiable tile rasterizer~\cite{kerbl2023gaussians}. Its explicit representation enables real-time rendering, but densification can create millions of primitives.
+
+Each Gaussian stores position, anisotropic scale and rotation, opacity, and view-dependent color. Consequently, excessive primitive counts increase storage, memory traffic, sorting, and rasterization work. The original 3DGS density controller removes nearly transparent or excessively large Gaussians, but opacity alone may not capture every form of utility: a faint primitive can still cover useful structure, while an opaque primitive can duplicate nearby geometry.
+
+This project asks: \emph{Can a lightweight, multi-factor importance score remove redundant Gaussians more effectively than opacity-only or random ranking while preserving novel-view quality?} We test an in-training score that multiplies robustly normalized opacity and volume with a logarithmic accumulated-gradient term. Unlike a post-training compressor, pruning is inserted into continued optimization so survivors can recover. The contribution is a controlled ablation over four ranking rules, three compression levels, and three structurally different scenes. The central outcome is negative but informative: opacity-only is consistently best, while gradient activity improves the weaker opacity-volume score.
+
+\section{Related Work}
+\paragraph{Radiance fields and 3DGS.}
+NeRF encodes density and radiance with an MLP optimized through differentiable volume rendering~\cite{mildenhall2020nerf}. Mip-NeRF 360 addresses aliasing and unbounded captures~\cite{barron2022mipnerf360}. Kerbl \etal replace ray-marched neural fields with explicit anisotropic Gaussians initialized from Structure-from-Motion points~\cite{kerbl2023gaussians}. Their optimizer interleaves reconstruction with density control: large view-space position gradients trigger cloning or splitting, whereas low opacity and excessive scale trigger pruning.
+
+\paragraph{Gaussian compression.}
+Fan \etal~\cite{fan2024lightgaussian} demonstrate extensive redundancy with LightGaussian, which ranks primitives by global significance, prunes after initial training, and applies recovery and attribute compression. Yang \etal~\cite{yang2024sundae} instead model relationships between primitives through graph-based spectral pruning and a neural compensation head. MetaSapiens~\cite{lin2024rtgs} targets mobile point-based neural rendering with efficiency-aware pruning and foveated rendering. These systems optimize broader compression or deployment pipelines. Our narrower study isolates signals already available in the official optimizer, leaves the CUDA rasterizer unchanged, and applies equal-count pruning during continued training. This design permits a direct comparison among random, opacity, volume, and gradient-informed rankings.
+
+\section{Model and Method}
+\subsection{Importance Signals}
+For Gaussian $i$, let $\alpha_i\in(0,1)$ be activated opacity and $\mathbf{s}_i=(s_{ix},s_{iy},s_{iz})$ its activated scale. We use the ellipsoid-volume proxy
+\begin{equation}
+    V_i=s_{ix}s_{iy}s_{iz}.
+    \label{eq:volume}
+\end{equation}
+During training, every visible Gaussian receives a gradient with respect to its projected 2D position $\boldsymbol{\mu}^{2D}_i$. We accumulate its magnitude and observation count:
+\begin{equation}
+ G_i=\frac{1}{n_i}\sum_{t=1}^{n_i}
+ \left\lVert\nabla_{\boldsymbol{\mu}^{2D}_i}\mathcal{L}_t\right\rVert_2 .
+ \label{eq:gradient}
+\end{equation}
+$G_i$ is an optimization-activity proxy, not exact visibility: a large value means the reconstruction loss is repeatedly trying to move that projected Gaussian.
+
+Because the signals have different scales and outliers, each population statistic $x$ is normalized using its first and 99th percentiles:
+\begin{equation}
+ \widetilde{x}_i=\operatorname{clip}\!\left(
+ \frac{x_i-q_{.01}(x)}{q_{.99}(x)-q_{.01}(x)},0,1\right).
+ \label{eq:normalize}
+\end{equation}
+The proposed full importance score is
+\begin{equation}
+ I_i=\widetilde{\alpha}_i\widetilde{V}_i
+ \log(1+\widetilde{G}_i).
+ \label{eq:importance}
+\end{equation}
+The logarithm limits the influence of unusually large gradients. We evaluate four rankings: random; $\widetilde{\alpha}$; $\widetilde{\alpha}\widetilde V$; and Eq.~\ref{eq:importance}. The final two form an ablation of the gradient term.
+
+\subsection{Staged Prune-and-Optimize Protocol}
+Every experiment begins from the same scene-specific iteration-15,000 checkpoint, after standard densification. Densification remains disabled thereafter so all methods rank the same initial population and cannot replace deleted Gaussians. Pruning occurs at iterations 16,000, 20,000, and 24,000. For target final retention $R\in\{.75,.50,.25\}$, event $k\in\{1,2,3\}$ retains
+\begin{equation}
+ r_k=1-\frac{k}{3}(1-R).
+ \label{eq:schedule}
+\end{equation}
+Thus, the aggressive 25\% condition follows 100\%$\rightarrow$75\%$\rightarrow$50\%$\rightarrow$25\%. At each event, the lowest-ranked exact count is removed; corresponding trainable tensors and Adam optimizer state are filtered together. Optimization then continues to iteration 30,000. This matched schedule prevents different methods from receiving different model capacities or recovery budgets.
+
+\section{Experiments and Results}
+\subsection{Setup}
+We use Bicycle and Garden (outdoor, unbounded) and Room (indoor, bounded) from Mip-NeRF 360. All runs use the repository's LLFF holdout split, default 1.6K maximum image width, the official differentiable rasterizer, and 30,000 total iterations. Experiments run on an NVIDIA A100-SXM4 40GB with PyTorch 2.8.0 and CUDA 12.8. Reconstruction is evaluated on held-out views using PSNR, SSIM~\cite{wang2004ssim}, and LPIPS~\cite{zhang2018lpips}; representation efficiency is measured by Gaussian count and binary PLY size. Higher PSNR/SSIM and lower LPIPS are better. We do not report FPS or peak GPU memory because synchronized measurements were not collected.
+
+\begin{table}[t]
+    \centering
+    \caption{Unpruned iteration-30,000 baselines for the three evaluated Mip-NeRF 360 scenes. Quality is measured on held-out views; Count reports Gaussian primitives and PLY size uses MiB.}
+    \label{tab:baselines}
+    \scriptsize
+    \setlength{\tabcolsep}{3.2pt}
+    \begin{tabular}{lrrrrr}
+        \toprule
+        Scene & PSNR & SSIM & LPIPS & Count & MiB\\
+        \midrule
+        Bicycle & 25.136 & .7473 & .2422 & 4.770M & 1128\\
+        Garden  & 27.419 & .8577 & .1216 & 4.230M & 1000\\
+        Room    & 31.740 & .9278 & .1958 & 1.250M & 296\\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+Table~\ref{tab:baselines} shows substantial variation in scene complexity. Because each pruning run retains an exact fraction of its checkpoint population and the serialized record size per Gaussian is fixed, final count and PLY storage fall almost linearly with retention. At 25\%, Bicycle, Garden, and Room contain 1.193M, 1.057M, and 0.313M Gaussians and occupy 282, 250, and 74 MiB, respectively.
+
+\begin{table*}[t]
+    \centering
+    \caption{Complete main comparison at iteration 30,000. Bicycle, Garden, and Room columns report scene-specific PSNR; the last three columns are unweighted cross-scene means. Bold marks the best ranking rule at each retention. Full scene-level SSIM and LPIPS values are provided in the supplementary tables.}
+    \label{tab:averages}
+    \scriptsize
+    \setlength{\tabcolsep}{6.2pt}
+    \begin{tabular}{llrrrrrr}
+        \toprule
+        Retained & Ranking & Bicycle PSNR & Garden PSNR & Room PSNR & Mean PSNR$\uparrow$ & Mean SSIM$\uparrow$ & Mean LPIPS$\downarrow$\\
+        \midrule
+        100\% & Unpruned & 25.136 & 27.419 & 31.740 & 28.098 & .8442 & .1865\\
+        \midrule
+        75\% & Random & 25.122 & 27.238 & 31.641 & 28.000 & .8400 & .1948\\
+        75\% & \textbf{Opacity} & \textbf{25.180} & \textbf{27.324} & \textbf{31.759} & \textbf{28.088} & \textbf{.8441} & \textbf{.1870}\\
+        75\% & Opacity$\times$volume & 24.900 & 27.233 & 31.683 & 27.939 & .8387 & .1956\\
+        75\% & Full importance & 25.062 & 27.280 & 31.713 & 28.018 & .8423 & .1906\\
+        \midrule
+        50\% & Random & 25.029 & 27.056 & 31.384 & 27.823 & .8324 & .2107\\
+        50\% & \textbf{Opacity} & \textbf{25.140} & \textbf{27.224} & \textbf{31.738} & \textbf{28.034} & \textbf{.8423} & \textbf{.1935}\\
+        50\% & Opacity$\times$volume & 23.693 & 26.838 & 31.447 & 27.326 & .8041 & .2379\\
+        50\% & Full importance & 24.338 & 27.024 & 31.633 & 27.665 & .8238 & .2179\\
+        \midrule
+        25\% & Random & 24.809 & 26.576 & 30.947 & 27.444 & .8128 & .2475\\
+        25\% & \textbf{Opacity} & \textbf{24.896} & \textbf{26.759} & \textbf{31.419} & \textbf{27.691} & \textbf{.8248} & \textbf{.2285}\\
+        25\% & Opacity$\times$volume & 21.929 & 25.520 & 30.671 & 26.040 & .7317 & .3288\\
+        25\% & Full importance & 22.743 & 26.053 & 31.228 & 26.675 & .7615 & .2953\\
+        \bottomrule
+    \end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{../../results/figures/multiscene_metrics.pdf}
+    \caption{Three complementary quality--compression curves, averaged across Bicycle, Garden, and Room. Higher PSNR/SSIM and lower LPIPS are better. Opacity-only ranking remains strongest as compression increases.}
+    \label{fig:pareto}
+\end{figure}
+
+\subsection{Multiscene Findings}
+Table~\ref{tab:averages} and Fig.~\ref{fig:pareto} give the principal result. Opacity is best at every retention under all three metrics. At 75\%, it is nearly indistinguishable from the unpruned baseline on average. Even after removing 75\% of the Gaussians, it loses only 0.407 dB PSNR, 0.0194 SSIM, and 0.0420 LPIPS. The three scene-specific PSNR columns confirm that opacity also wins separately on every scene at 25\% retention, so the conclusion is not driven by one dataset.
+
+The proposed full score does not beat opacity or random pruning at 50\% or 25\%; therefore the primary hypothesis is rejected. However, the gradient ablation is consistently positive. At 25\%, full importance improves opacity$\times$volume by 0.814 dB on Bicycle, 0.533 dB on Garden, and 0.557 dB on Room. The three-scene mean gain is 0.635 dB, with SSIM improving by 0.0299 and LPIPS decreasing by 0.0336. Gradient activity therefore carries useful information, but multiplication by volume remains harmful.
+
+\subsection{Interpretation and Limitations}
+The volume product favors spatially large primitives and can assign a small score to thin, high-frequency structure. Moreover, any near-zero normalized factor drives the entire product toward zero, even when the other signals indicate usefulness. Continued optimization repairs some damage, but cannot recreate deleted primitives because post-checkpoint densification is disabled.
+
+The study has three main limitations. First, every configuration was evaluated once; random pruning lacks multi-seed uncertainty estimates. Second, only three Mip-NeRF 360 scenes were used. Third, count and PLY size quantify representation compression, not synchronized inference FPS or peak GPU memory. Future work should test more scenes and seeds, collect device-level efficiency measurements, and replace the strict product with a learned or validated weighted additive rule, $w_\alpha\widetilde\alpha+w_V\widetilde V+w_G\log(1+\widetilde G)$, so one small component cannot erase evidence from the others.
+
+\clearpage
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{../../results/figures/multiscene_qualitative_all_methods.png}
+    \caption{Matched held-out views at 25\% retention for all four ranking rules and all three scenes. Every method has the same scene-specific Gaussian count. Opacity-only remains closest to ground truth; the opacity$\times$volume product causes the strongest degradation, particularly on Bicycle's thin structure. Every panel is a direct experiment output.}
+    \label{fig:qualitative}
+\end{figure}
+
+Figure~\ref{fig:qualitative} provides the qualitative counterpart to Table~\ref{tab:averages}: the ordering is most visible on Bicycle, while Garden and Room show smaller but consistent differences.
+
+\section{Conclusions}
+This work implemented and evaluated training-time importance pruning in the official 3DGS pipeline. Across 39 configurations, opacity-only ranking provides the best quality--compression trade-off: retaining 25\% of the primitives reduces count and PLY storage by 75\% while losing only 0.407 dB mean PSNR. The proposed multiplicative opacity-volume-gradient score did not outperform opacity or random ranking, so its hypothesis is not supported. The ablation nevertheless reveals a reproducible secondary result: gradient activity improves opacity$\times$volume on all three scenes, but the volume factor and multiplicative bottleneck dominate under aggressive compression. Negative evidence is useful here because it narrows the design space toward additive, calibrated, or screen-space-aware scores rather than additional unweighted products.
+
+\paragraph{Code availability.}
+Code, Anvil batch scripts, environment instructions, and reproduction commands are available at \url{https://github.com/Chandra-Sai-Reddy/adaptive-importance-pruning-3dgs}. Large datasets and trained checkpoints are excluded.
+
+\clearpage
+\section{Peer Evaluation}
+This is a solo project. Chandra Sai Reddy Donthireddy designed the method, constructed the environment, implemented importance instrumentation and optimizer-safe pruning, executed and diagnosed the experiments, analyzed the results, documented the repository, and prepared the poster and report. Self-evaluation: 20/20.
+
+{
+    \small
+    \bibliographystyle{ieeenat_fullname}
+    \bibliography{main}
+}
+
+\clearpage
+\onecolumn
+\appendix
+\section{Complete Scene-Level Results}
+Tables~\ref{tab:supp-bicycle}--\ref{tab:supp-room} report every evaluated configuration. Values are the direct outputs of the official 3DGS metric script; displayed values are rounded only for readability. At a fixed scene and retention, all ranking methods have the same Gaussian count and PLY size, so differences isolate the ranking decision and subsequent recovery optimization.
+
+\begin{table}[h]
+    \centering
+    \caption{Complete Bicycle results at iteration 30,000. Higher PSNR/SSIM and lower LPIPS are better.}
+    \label{tab:supp-bicycle}
+    \footnotesize
+    \renewcommand{\arraystretch}{0.94}
+    \setlength{\tabcolsep}{9pt}
+    \begin{tabular}{lrrrrrr}
+        \toprule
+        Ranking & Retained & PSNR & SSIM & LPIPS & Gaussians & PLY MiB\\
+        \midrule
+        Unpruned & 100\% & 25.1361 & .7473 & .2422 & 4,770,285 & 1128.2\\
+        Random & 75\% & 25.1222 & .7432 & .2511 & 3,577,714 & 846.2\\
+        Random & 50\% & 25.0288 & .7347 & .2678 & 2,385,142 & 564.1\\
+        Random & 25\% & 24.8093 & .7128 & .3049 & 1,192,571 & 282.1\\
+        Opacity & 75\% & 25.1802 & .7483 & .2420 & 3,577,714 & 846.2\\
+        Opacity & 50\% & 25.1402 & .7482 & .2481 & 2,385,142 & 564.1\\
+        Opacity & 25\% & 24.8958 & .7279 & .2885 & 1,192,571 & 282.1\\
+        Opacity$\times$volume & 75\% & 24.9003 & .7371 & .2596 & 3,577,714 & 846.2\\
+        Opacity$\times$volume & 50\% & 23.6926 & .6570 & .3416 & 2,385,142 & 564.1\\
+        Opacity$\times$volume & 25\% & 21.9292 & .5440 & .4581 & 1,192,571 & 282.1\\
+        Full importance & 75\% & 25.0617 & .7450 & .2496 & 3,577,714 & 846.2\\
+        Full importance & 50\% & 24.3385 & .7030 & .3048 & 2,385,142 & 564.1\\
+        Full importance & 25\% & 22.7430 & .5873 & .4124 & 1,192,571 & 282.1\\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[h]
+    \centering
+    \caption{Complete Garden results at iteration 30,000 under the same matched protocol.}
+    \label{tab:supp-garden}
+    \footnotesize
+    \renewcommand{\arraystretch}{0.94}
+    \setlength{\tabcolsep}{9pt}
+    \begin{tabular}{lrrrrrr}
+        \toprule
+        Ranking & Retained & PSNR & SSIM & LPIPS & Gaussians & PLY MiB\\
+        \midrule
+        Unpruned & 100\% & 27.4189 & .8577 & .1216 & 4,229,557 & 1000.3\\
+        Random & 75\% & 27.2384 & .8517 & .1311 & 3,172,168 & 750.3\\
+        Random & 50\% & 27.0562 & .8419 & .1499 & 2,114,778 & 500.2\\
+        Random & 25\% & 26.5762 & .8151 & .1994 & 1,057,389 & 250.1\\
+        Opacity & 75\% & 27.3243 & .8562 & .1235 & 3,172,168 & 750.3\\
+        Opacity & 50\% & 27.2239 & .8519 & .1340 & 2,114,778 & 500.2\\
+        Opacity & 25\% & 26.7591 & .8267 & .1806 & 1,057,389 & 250.1\\
+        Opacity$\times$volume & 75\% & 27.2328 & .8528 & .1282 & 3,172,168 & 750.3\\
+        Opacity$\times$volume & 50\% & 26.8380 & .8346 & .1601 & 2,114,778 & 500.2\\
+        Opacity$\times$volume & 25\% & 25.5202 & .7486 & .2753 & 1,057,389 & 250.1\\
+        Full importance & 75\% & 27.2796 & .8546 & .1257 & 3,172,168 & 750.3\\
+        Full importance & 50\% & 27.0244 & .8431 & .1473 & 2,114,778 & 500.2\\
+        Full importance & 25\% & 26.0530 & .7830 & .2448 & 1,057,389 & 250.1\\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[h]
+    \centering
+    \caption{Complete Room results at iteration 30,000 under the same matched protocol.}
+    \label{tab:supp-room}
+    \footnotesize
+    \renewcommand{\arraystretch}{0.94}
+    \setlength{\tabcolsep}{9pt}
+    \begin{tabular}{lrrrrrr}
+        \toprule
+        Ranking & Retained & PSNR & SSIM & LPIPS & Gaussians & PLY MiB\\
+        \midrule
+        Unpruned & 100\% & 31.7404 & .9278 & .1958 & 1,250,447 & 295.7\\
+        Random & 75\% & 31.6407 & .9251 & .2020 & 937,835 & 221.8\\
+        Random & 50\% & 31.3836 & .9205 & .2143 & 625,224 & 147.9\\
+        Random & 25\% & 30.9467 & .9106 & .2380 & 312,612 & 73.9\\
+        Opacity & 75\% & 31.7592 & .9278 & .1954 & 937,835 & 221.8\\
+        Opacity & 50\% & 31.7378 & .9268 & .1984 & 625,224 & 147.9\\
+        Opacity & 25\% & 31.4194 & .9199 & .2165 & 312,612 & 73.9\\
+        Opacity$\times$volume & 75\% & 31.6829 & .9262 & .1990 & 937,835 & 221.8\\
+        Opacity$\times$volume & 50\% & 31.4474 & .9206 & .2121 & 625,224 & 147.9\\
+        Opacity$\times$volume & 25\% & 30.6711 & .9024 & .2531 & 312,612 & 73.9\\
+        Full importance & 75\% & 31.7132 & .9273 & .1964 & 937,835 & 221.8\\
+        Full importance & 50\% & 31.6330 & .9254 & .2015 & 625,224 & 147.9\\
+        Full importance & 25\% & 31.2281 & .9143 & .2286 & 312,612 & 73.9\\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\end{document}

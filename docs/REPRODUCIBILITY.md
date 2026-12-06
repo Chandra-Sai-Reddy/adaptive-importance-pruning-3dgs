@@ -1,15 +1,15 @@
-# Reproducing the Bicycle baseline
+# Reproducing the completed multiscene study
 
-This document records the completed baseline experiment used in the preliminary report. It does not claim adaptive-pruning results: the pruning implementation and controlled comparisons remain future work.
+This document records the final protocol used for the 39 evaluated configurations in the project report. It covers Bicycle, Garden, and Room baselines and the random, opacity, opacity-volume, and full-importance comparisons at 75%, 50%, and 25% retention.
 
 ## Inputs
 
 - Code: this repository, including all Git submodules
-- Dataset: Mip-NeRF 360 Bicycle scene
+- Dataset: Mip-NeRF 360 Bicycle, Garden, and Room scenes
 - Dataset project page: https://jonbarron.info/mipnerf360/
 - Verified scene directory: `/anvil/scratch/x-cdonthireddy/3dgs/datasets/mipnerf360/bicycle`
 
-The scene directory must contain `images/`, `images_2/`, `images_4/`, `images_8/`, and `sparse/0/`. The extracted Bicycle scene occupied approximately 2.6 GB.
+Each scene directory must contain `images/`, `images_2/`, `images_4/`, `images_8/`, and `sparse/0/`. Verify that image files referenced by COLMAP exist before submitting GPU jobs.
 
 ## Before submitting jobs
 
@@ -78,6 +78,40 @@ sacct -j "$TRAIN_JOB" --format=JobID,JobName,Partition,State,Elapsed,Start,End,E
 
 Job output and error logs use the `%x-%j.out` and `%x-%j.err` pattern in the configured log directory.
 
+## 4. Train Garden and Room baselines
+
+The multiscene baseline array uses `--disable_viewer`, avoiding GUI-port collisions when array tasks share a node.
+
+```bash
+BASELINE_JOB=$(sbatch --parsable slurm/train_scene_baseline_array.slurm)
+echo "$BASELINE_JOB"
+```
+
+Both scenes train for 30,000 iterations and are rendered and evaluated by the same job.
+
+| Scene | PSNR | SSIM | LPIPS | Gaussians |
+|---|---:|---:|---:|---:|
+| Garden | 27.4189 | 0.8577 | 0.1216 | 4,229,557 |
+| Room | 31.7404 | 0.9278 | 0.1958 | 1,250,447 |
+
+## 5. Run the full multiscene pruning grid
+
+The production array maps 24 tasks to 2 scenes × 4 ranking rules × 3 retention targets. Each task resumes from the corresponding iteration-15,000 baseline checkpoint, applies three staged pruning events, trains to iteration 30,000, renders held-out views, and calculates PSNR, SSIM, and LPIPS.
+
+```bash
+PRUNING_JOB=$(sbatch --parsable slurm/run_multiscene_pruning_array.slurm)
+echo "$PRUNING_JOB"
+```
+
+Monitor expanded array tasks with:
+
+```bash
+squeue -r -j "$PRUNING_JOB" -o "%.18i %.24j %.12P %.10T %.10M %.10l %.50R"
+sacct -j "$PRUNING_JOB" --format=JobID,JobName%24,Partition,State,Elapsed,Start,End,ExitCode
+```
+
+All 24 tasks in the verified production array completed successfully. The final aggregate table is committed as `results/multiscene_summary.csv`; the complete interpretation is in `docs/FINAL_RESULTS.md`.
+
 ## Reproducibility boundary
 
-The repository intentionally excludes the 2.6 GB dataset, the 12 GB trained model directory, downloaded VGG/LPIPS weights, and scheduler logs. The exact job scripts, software configuration, commands, job identifiers, timings, and aggregate metrics are retained here. Numerical results can vary slightly with GPU model, dependency revisions, and nondeterministic CUDA operations.
+This repository keeps the implementation, exact Slurm protocol, environment notes, machine-readable metrics, report, and final figures. It excludes dataset archives, checkpoints, model directories, scheduler logs, downloaded perceptual-model weights, rendered-image directories, and PLY point clouds. Those artifacts occupy many gigabytes and can be regenerated with the commands above. Numerical results can vary slightly with GPU model, dependency revisions, and nondeterministic CUDA operations.

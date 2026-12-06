@@ -1,7 +1,14 @@
 *.pyc
+.DS_Store
 .vscode
 output
 build
+*.egg-info/
+logs/
+*.out
+*.err
+*.pth
+*.ply
 diff_rasterization/diff_rast.egg-info
 diff_rasterization/dist
 tensorboard_3d

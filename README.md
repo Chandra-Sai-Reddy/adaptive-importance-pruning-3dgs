@@ -2,15 +2,22 @@
 
 CSC 8851 Deep Learning project by Chandra Sai Reddy Donthireddy. This fork investigates importance-aware pruning schedules for reducing the memory and storage cost of 3D Gaussian Splatting while preserving novel-view quality.
 
-## Current reproducible milestone
+## Completed project
 
-The official 3DGS baseline has been reproduced on the Mip-NeRF 360 Bicycle scene using one NVIDIA A100-SXM4-40GB GPU. The completed 30,000-iteration run obtained **25.1361 dB PSNR**, **0.7473 SSIM**, and **0.2422 LPIPS**, with **4,770,285 Gaussians** and a **1.2 GB** final point cloud. These are baseline measurements, not pruning results.
+This branch contains the final training-time pruning implementation and the reproducibility material for a controlled study on three Mip-NeRF 360 scenes: **Bicycle, Garden, and Room**. Four ranking rules—random, opacity, opacity × volume, and the proposed opacity × volume × gradient-activity score—were evaluated at 75%, 50%, and 25% retention from common iteration-15,000 checkpoints. Together with the three unpruned baselines, the study contains **39 evaluated configurations**.
+
+The primary hypothesis was not supported: **opacity-only ranking gave the best quality–compression trade-off on every scene**. At 25% retention it reduced Gaussian count and PLY storage by 75% while losing only **0.407 dB mean PSNR** relative to the unpruned baselines. The full score did, however, improve the opacity × volume ablation by **0.635 dB mean PSNR**, indicating that gradient activity is useful even though the multiplicative volume term is poorly calibrated.
+
+![Cross-scene quality-compression curves](results/figures/multiscene_metrics.png)
 
 - [Purdue Anvil environment setup](docs/ANVIL_SETUP.md)
-- [Baseline reproduction and verified results](docs/REPRODUCIBILITY.md)
-- [Slurm training, evaluation, and smoke-test scripts](slurm/)
+- [Complete reproduction protocol](docs/REPRODUCIBILITY.md)
+- [Final results and interpretation](docs/FINAL_RESULTS.md)
+- [Machine-readable results](results/multiscene_summary.csv)
+- [Final report (PDF and LaTeX source)](docs/report/)
+- [Anvil baseline, pruning, evaluation, and smoke-test scripts](slurm/)
 
-> Project status: baseline reproduction and infrastructure are complete. Adaptive-pruning implementation and controlled comparisons are in progress.
+> Project status: implementation, all 39 evaluations, analysis, figures, and final report are complete. Datasets, checkpoints, rendered-image directories, scheduler logs, and PLY models are intentionally excluded because of their size.
 
 ---
 
